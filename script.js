@@ -1,14 +1,14 @@
 class AudiobookDJ {
     constructor() {
-        this.vinyl = document.getElementById('vinyl');
-        this.audioFile = document.getElementById('audioFile');
-        this.playBtn = document.getElementById('playBtn');
-        this.pauseBtn = document.getElementById('pauseBtn');
-        this.resetBtn = document.getElementById('resetBtn');
-        this.speedDisplay = document.getElementById('speedDisplay');
-        this.directionDisplay = document.getElementById('directionDisplay');
-        this.timeDisplay = document.getElementById('timeDisplay');
-        this.progressFill = document.getElementById('progressFill');
+        this.vinyl = document.getElementById("vinyl");
+        this.audioFile = document.getElementById("audioFile");
+        this.playBtn = document.getElementById("playBtn");
+        this.pauseBtn = document.getElementById("pauseBtn");
+        this.resetBtn = document.getElementById("resetBtn");
+        this.speedDisplay = document.getElementById("speedDisplay");
+        this.directionDisplay = document.getElementById("directionDisplay");
+        this.timeDisplay = document.getElementById("timeDisplay");
+        this.progressFill = document.getElementById("progressFill");
 
         this.audio = new Audio();
         this.audioContext = null;
@@ -17,53 +17,61 @@ class AudiobookDJ {
         this.isDragging = false;
         this.currentRotation = 0;
         this.lastAngle = 0;
-        this.rotationSpeed = 0;
         this.playbackRate = 1;
-        this.direction = 1; // 1 for forward, -1 for reverse
-        
-        // Momentum system
-        this.momentum = 0; // Accumulated momentum from spinning
-        this.maxMomentum = 100; // Maximum momentum value
-        this.momentumDecay = 0.95; // How fast momentum decays when not spinning
-        this.momentumBuild = 0.3; // How fast momentum builds up
+        this.direction = 1; // 1 = clockwise, -1 = counter-clockwise
+
+        // Rotation handling and thresholds
+        this.angleDeadzoneRad = 0.05; // ~2.9° deadzone to avoid jitter
+        this.maxPlaybackRate = 3.0; // clamp for CW speed up
+        this.cwRatePerRad = 0.15; // slower cumulative rate increase per radian (needs ~2+ rotations to max)
+        this.cwPlaybackRate = 1.0; // accumulative CW rate while dragging
+
+        // Direction switching hysteresis
+        this.directionLock = 0; // 0 = none, 1 = CW, -1 = CCW
+        this.switchThresholdDeg = 20; // require ~20° CCW before switching from CW
+        this.switchAccumNegDeg = 0; // accumulates CCW while locked CW
+
+        // CCW seek behavior
+        this.seekAngleStepDeg = 15; // degrees per backward seek step
+        this.seekStepSeconds = 5; // seconds jumped back per step
+        this.ccwAngleAccumulatorDeg = 0; // accumulates CCW rotation for stepping
+
+        // Timing used only for basic state tracking
         this.lastDragTime = 0;
-        this.dragDuration = 0; // How long we've been dragging
-        
-        // Reverse chunk management
-        this.chunkDuration = 1.5; // seconds per chunk for better word comprehension
-        this.chunkGap = 0.2; // gap between chunks in seconds
-        this.currentChunkStart = 0;
-        this.isInGap = false;
-        this.lastChunkTime = 0;
+        this.dragDuration = 0;
 
         this.initEventListeners();
         this.animationLoop();
     }
 
     initEventListeners() {
-        this.audioFile.addEventListener('change', (e) => this.loadAudio(e));
-        this.playBtn.addEventListener('click', () => this.play());
-        this.pauseBtn.addEventListener('click', () => this.pause());
-        this.resetBtn.addEventListener('click', () => this.reset());
+        this.audioFile.addEventListener("change", (e) => this.loadAudio(e));
+        this.playBtn.addEventListener("click", () => this.play());
+        this.pauseBtn.addEventListener("click", () => this.pause());
+        this.resetBtn.addEventListener("click", () => this.reset());
 
         // Turntable interaction
-        this.vinyl.addEventListener('mousedown', (e) => this.startDrag(e));
-        document.addEventListener('mousemove', (e) => this.drag(e));
-        document.addEventListener('mouseup', () => this.stopDrag());
+        this.vinyl.addEventListener("mousedown", (e) => this.startDrag(e));
+        document.addEventListener("mousemove", (e) => this.drag(e));
+        document.addEventListener("mouseup", () => this.stopDrag());
 
         // Touch support
-        this.vinyl.addEventListener('touchstart', (e) => this.startDrag(e.touches[0]));
-        document.addEventListener('touchmove', (e) => {
+        this.vinyl.addEventListener("touchstart", (e) =>
+            this.startDrag(e.touches[0])
+        );
+        document.addEventListener("touchmove", (e) => {
             if (this.isDragging) {
                 e.preventDefault();
                 this.drag(e.touches[0]);
             }
         });
-        document.addEventListener('touchend', () => this.stopDrag());
+        document.addEventListener("touchend", () => this.stopDrag());
 
         // Audio events
-        this.audio.addEventListener('timeupdate', () => this.updateDisplay());
-        this.audio.addEventListener('loadedmetadata', () => this.updateDisplay());
+        this.audio.addEventListener("timeupdate", () => this.updateDisplay());
+        this.audio.addEventListener("loadedmetadata", () =>
+            this.updateDisplay()
+        );
     }
 
     loadAudio(event) {
@@ -80,35 +88,42 @@ class AudiobookDJ {
         if (this.audio.src && !this.isPlaying) {
             this.audio.play();
             this.isPlaying = true;
-            this.vinyl.classList.add('spinning');
+            this.vinyl.classList.add("spinning");
         }
     }
 
     pause() {
         this.audio.pause();
         this.isPlaying = false;
-        this.vinyl.classList.remove('spinning');
+        this.vinyl.classList.remove("spinning");
     }
 
     reset() {
         this.pause();
         this.audio.currentTime = 0;
         this.currentRotation = 0;
-        this.rotationSpeed = 0;
         this.direction = 1;
-        this.currentChunkStart = 0;
-        this.isInGap = false;
+        this.playbackRate = 1;
+        this.ccwAngleAccumulatorDeg = 0;
+        this.cwPlaybackRate = 1.0;
+        this.directionLock = 0;
+        this.switchAccumNegDeg = 0;
+        this.vinyl.style.transform = `rotate(0deg)`;
+        this.speedDisplay.textContent = `1.0x`;
+        this.directionDisplay.textContent = "Forward";
         this.updateDisplay();
     }
 
     startDrag(e) {
         this.isDragging = true;
-        this.vinyl.classList.remove('spinning');
-        
-        // Initialize momentum tracking
+        this.vinyl.classList.remove("spinning");
+
+        // Initialize drag state
         this.lastDragTime = Date.now();
         this.dragDuration = 0;
-        
+        this.ccwAngleAccumulatorDeg = 0;
+
+        // Reference point: center of the vinyl element
         const rect = this.vinyl.getBoundingClientRect();
         const centerX = rect.left + rect.width / 2;
         const centerY = rect.top + rect.height / 2;
@@ -118,164 +133,145 @@ class AudiobookDJ {
     drag(e) {
         if (!this.isDragging || !this.audio.src) return;
 
+        // Compute current angle relative to center of vinyl
         const rect = this.vinyl.getBoundingClientRect();
         const centerX = rect.left + rect.width / 2;
         const centerY = rect.top + rect.height / 2;
         const angle = Math.atan2(e.clientY - centerY, e.clientX - centerX);
-        
+
+        // Delta angle (handle 0°/360° wrap)
         let deltaAngle = angle - this.lastAngle;
-        
-        // Handle angle wrap-around
         if (deltaAngle > Math.PI) deltaAngle -= 2 * Math.PI;
         if (deltaAngle < -Math.PI) deltaAngle += 2 * Math.PI;
-        
+
+        // Ignore tiny movements (deadzone) and static drags
+        if (Math.abs(deltaAngle) < this.angleDeadzoneRad) {
+            this.lastAngle = angle;
+            return;
+        }
+
+        // Rotate the visual vinyl
         this.currentRotation += deltaAngle * (180 / Math.PI);
         this.vinyl.style.transform = `rotate(${this.currentRotation}deg)`;
-        
-        // Calculate rotation speed and momentum
-        const now = Date.now();
-        const deltaTime = now - this.lastDragTime;
-        
-        if (deltaTime > 0) {
-            const instantSpeed = Math.abs(deltaAngle) * 10;
-            this.direction = deltaAngle > 0 ? 1 : -1;
-            
-            // Build momentum based on speed and duration
-            this.dragDuration += deltaTime;
-            const speedFactor = Math.min(instantSpeed / 5, 1); // Normalize speed
-            const durationFactor = Math.min(this.dragDuration / 2000, 1); // Duration bonus (2 seconds max)
-            
-            // Add momentum based on current speed and how long we've been spinning
-            this.momentum += speedFactor * this.momentumBuild * (1 + durationFactor);
-            this.momentum = Math.min(this.momentum, this.maxMomentum);
-            
-            // Use momentum + instant speed for final rotation speed
-            this.rotationSpeed = instantSpeed + (this.momentum * 0.3);
+
+        // Determine direction based on deltaAngle sign
+        const isCW = deltaAngle > 0;
+
+        if (isCW) {
+            // Lock to CW and clear CCW switching accumulator
+            this.directionLock = 1;
+            this.switchAccumNegDeg = 0;
+
+            // Reset CCW accumulator when switching to CW
+            this.ccwAngleAccumulatorDeg = 0;
+
+            // Monotonic increase of speed while rotating CW
+            this.cwPlaybackRate = Math.min(
+                this.maxPlaybackRate,
+                this.cwPlaybackRate + Math.abs(deltaAngle) * this.cwRatePerRad
+            );
+            this.playbackRate = this.cwPlaybackRate;
+            this.audio.playbackRate = this.playbackRate;
+            this.directionDisplay.textContent = "Clockwise (Speed)";
+            this.speedDisplay.textContent = `${this.playbackRate.toFixed(1)}x`;
+        } else {
+            // If currently locked CW and minor CCW jitter happens, require threshold to switch
+            if (this.directionLock === 1 && this.cwPlaybackRate > 1.0) {
+                this.switchAccumNegDeg +=
+                    Math.abs(deltaAngle) * (180 / Math.PI);
+                if (this.switchAccumNegDeg < this.switchThresholdDeg) {
+                    // Ignore small CCW movement; keep current CW speed
+                    this.lastDragTime = Date.now();
+                    this.lastAngle = angle;
+                    return;
+                }
+                // Passed threshold: switch to CCW mode and reset CW speed
+                this.directionLock = -1;
+                this.cwPlaybackRate = 1.0;
+            }
+
+            // Counter-clockwise: jump backward in timeline (no reverse playback)
+            // Always keep playback at 1x while seeking
+            this.audio.playbackRate = 1.0;
+            this.playbackRate = 1.0;
+            this.speedDisplay.textContent = `1.0x`;
+            this.directionDisplay.textContent = "Backwards";
+
+            // Accumulate CCW rotation and seek back in steps
+            this.ccwAngleAccumulatorDeg +=
+                Math.abs(deltaAngle) * (180 / Math.PI);
+            if (this.ccwAngleAccumulatorDeg >= this.seekAngleStepDeg) {
+                const steps = Math.floor(
+                    this.ccwAngleAccumulatorDeg / this.seekAngleStepDeg
+                );
+                const secondsBack = steps * this.seekStepSeconds;
+                this.audio.currentTime = Math.max(
+                    0,
+                    this.audio.currentTime - secondsBack
+                );
+                this.ccwAngleAccumulatorDeg -= steps * this.seekAngleStepDeg;
+            }
         }
-        
-        this.lastDragTime = now;
-        
-        // Update playback based on rotation
-        this.updatePlayback();
-        
+
+        // Track time for completeness (not used for control)
+        this.lastDragTime = Date.now();
         this.lastAngle = angle;
     }
 
     stopDrag() {
         this.isDragging = false;
-        this.dragDuration = 0; // Reset drag duration
+        this.dragDuration = 0;
+        this.ccwAngleAccumulatorDeg = 0;
+        // Reset speed back to 1x when user stops dragging
+        this.playbackRate = 1.0;
+        this.audio.playbackRate = 1.0;
+        this.speedDisplay.textContent = `1.0x`;
+        this.directionDisplay.textContent = "Forward";
         if (this.isPlaying) {
-            this.vinyl.classList.add('spinning');
+            this.vinyl.classList.add("spinning");
         }
-        // Gradually slow down using momentum decay
-        this.rotationSpeed *= 0.9;
+        // Clear CW accumulators and locks
+        this.cwPlaybackRate = 1.0;
+        this.directionLock = 0;
+        this.switchAccumNegDeg = 0;
     }
 
     updatePlayback() {
         if (!this.audio.src) return;
-
-        // Map rotation speed to playback rate (0.5x to 3x)
-        // But if not dragging and speed is very low, return to normal 1x
-        if (!this.isDragging && this.rotationSpeed < 0.1) {
-            this.playbackRate = 1.0;
-        } else {
-            this.playbackRate = Math.min(3, Math.max(0.5, this.rotationSpeed));
-        }
-        
-        if (this.direction === 1) {
-            // Forward playback
-            this.audio.playbackRate = this.playbackRate;
-            this.directionDisplay.textContent = 'Forward';
-            this.isInGap = false;
-            
-            // Scrub forward
-            if (this.isDragging) {
-                this.audio.currentTime = Math.min(
-                    this.audio.duration,
-                    this.audio.currentTime + (this.rotationSpeed * 0.1)
-                );
+        // When not dragging, normalize to 1x with no time-based controls
+        if (!this.isDragging) {
+            if (this.audio.playbackRate !== 1.0) {
+                this.audio.playbackRate = 1.0;
+                this.playbackRate = 1.0;
+                this.speedDisplay.textContent = `1.0x`;
+                this.directionDisplay.textContent = "Forward";
             }
-        } else {
-            // Reverse playback with chunks
-            this.directionDisplay.textContent = 'Reverse (Chunked)';
-            this.handleReverseChunks();
-        }
-        
-        this.speedDisplay.textContent = `${this.playbackRate.toFixed(1)}x`;
-        
-        // Auto-play when scratching
-        if (this.isDragging && !this.isPlaying && this.rotationSpeed > 0.1) {
-            this.play();
-        }
-    }
-
-    handleReverseChunks() {
-        if (!this.isDragging) return;
-        
-        const currentTime = this.audio.currentTime;
-        const now = Date.now();
-        
-        // Check if we should be in a gap
-        if (this.isInGap) {
-            if (now - this.lastChunkTime > this.chunkGap * 1000) {
-                this.isInGap = false;
-                this.currentChunkStart = currentTime;
-            } else {
-                return; // Still in gap, don't update audio
-            }
-        }
-        
-        // Move backwards within the current chunk
-        const chunkProgress = this.currentChunkStart - currentTime;
-        
-        if (chunkProgress < this.chunkDuration) {
-            // Still within chunk, move backwards
-            this.audio.currentTime = Math.max(
-                0,
-                currentTime - (this.rotationSpeed * 0.1)
-            );
-        } else {
-            // Reached end of chunk, enter gap
-            this.isInGap = true;
-            this.lastChunkTime = now;
-            // Jump to start of next chunk (backwards)
-            this.audio.currentTime = Math.max(
-                0,
-                this.currentChunkStart - this.chunkDuration - 0.5
-            );
-            this.pause(); // Pause during gap
-            setTimeout(() => {
-                if (this.direction === -1 && this.isDragging) {
-                    this.play();
-                }
-            }, this.chunkGap * 1000);
         }
     }
 
     updateDisplay() {
         if (!this.audio.src) return;
-        
+
         const current = this.audio.currentTime;
         const duration = this.audio.duration || 0;
-        
+
         const formatTime = (time) => {
             const minutes = Math.floor(time / 60);
             const seconds = Math.floor(time % 60);
-            return `${minutes}:${seconds.toString().padStart(2, '0')}`;
+            return `${minutes}:${seconds.toString().padStart(2, "0")}`;
         };
-        
-        this.timeDisplay.textContent = `${formatTime(current)} / ${formatTime(duration)}`;
+
+        this.timeDisplay.textContent = `${formatTime(current)} / ${formatTime(
+            duration
+        )}`;
         this.progressFill.style.width = `${(current / duration) * 100}%`;
     }
 
     animationLoop() {
-        if (!this.isDragging && this.rotationSpeed > 0.01) {
-            // Decay momentum when not dragging
-            this.momentum *= this.momentumDecay;
-            this.rotationSpeed *= 0.95;
+        // Keep playback normalized when idle; no momentum/time-based controls
+        if (!this.isDragging) {
             this.updatePlayback();
         }
-        
         requestAnimationFrame(() => this.animationLoop());
     }
 }
